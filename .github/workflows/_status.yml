@@ -1,0 +1,154 @@
+name: Update Status
+
+on:
+  schedule:
+    - cron: '0 4 4 * *'
+      timezone: Asia/Hong_Kong
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: status-branch-update
+  cancel-in-progress: false
+
+env:
+  STATUS_BRANCH: status
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Find and Download Latest Status Artifact
+        id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          RUN_IDS=$(gh run list \
+            --repo "$REPO" \
+            --limit 100 \
+            --json databaseId,createdAt \
+            --jq '[.[] | select(.createdAt >= (now - 7*86400 | todate))] | .[].databaseId')
+
+          FOUND=false
+
+          while read -r RUN_ID; do
+            [ -z "$RUN_ID" ] && continue
+
+            rm -rf ./artifact
+            mkdir -p ./artifact
+
+            if gh run download "$RUN_ID" \
+              --repo "$REPO" \
+              --name status-data \
+              --dir ./artifact >/dev/null 2>&1 \
+              && test -f ./artifact/status.json; then
+              echo "Using workflow run: $RUN_ID"
+              echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+              FOUND=true
+              break
+            fi
+          done <<< "$RUN_IDS"
+
+          echo "found=$FOUND" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Timestamped Status File
+        env:
+          FOUND: ${{ steps.status.outputs.found }}
+          SOURCE_RUN_ID: ${{ steps.status.outputs.run_id }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p output/status
+
+          TIMESTAMP=$(date -u '+%Y-%m-%d_%H%M%S')
+          CHECKED=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+          FILE="output/status/${TIMESTAMP}.txt"
+
+          if [ "$FOUND" = "true" ]; then
+            jq -r \
+              --arg updated "$CHECKED" \
+              --arg workflow "$GITHUB_WORKFLOW" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg source_run "$SOURCE_RUN_ID" \
+              '
+              "Status: Success",
+              "Status Update Time: \($updated)",
+              "Status Workflow: \($workflow)",
+              "Status Run ID: \($run_id)",
+              "Source Run ID: \($source_run)",
+              "",
+              "Image: \(.image)",
+              "Upstream Repository: \(.upstream)",
+              "Upstream Check Time: \(.checked)",
+              "Latest Upstream Version: \(.newest)",
+              "",
+              "Upstream Releases:",
+              (.releases[]? // ""),
+              "",
+              "Already Synced Versions:",
+              (.existing[]? // ""),
+              "",
+              "Pending Build Versions:",
+              (.pending[]? | .ref // "")
+              ' ./artifact/status.json > "$FILE"
+          else
+            {
+              echo "Status: Failed"
+              echo "Status Update Time: $CHECKED"
+              echo "Status Workflow: $GITHUB_WORKFLOW"
+              echo "Status Run ID: $GITHUB_RUN_ID"
+              echo "Error: No status-data artifact found in the last 7 days."
+            } > "$FILE"
+          fi
+
+          echo "Generated status file: $FILE"
+
+      - name: Create or Checkout Status Branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if git ls-remote --exit-code "$REPO_URL" \
+            "refs/heads/${STATUS_BRANCH}" >/dev/null 2>&1; then
+
+            git clone \
+              --branch "$STATUS_BRANCH" \
+              --single-branch \
+              "$REPO_URL" \
+              status-repo
+          else
+            mkdir status-repo
+            cd status-repo
+            git init -b "$STATUS_BRANCH"
+            git remote add origin "$REPO_URL"
+            cd ..
+          fi
+
+      - name: Append Status and Push
+        run: |
+          set -euo pipefail
+
+          FILE=$(find output/status -type f -name '*.txt' | head -n 1)
+
+          mkdir -p status-repo/status
+          cp "$FILE" status-repo/status/
+
+          cd status-repo
+
+          git add status/
+          git commit -m "Update status: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          git push -u origin "$STATUS_BRANCH"
