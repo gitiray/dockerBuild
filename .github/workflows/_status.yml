@@ -138,17 +138,17 @@ jobs:
             cd ..
           fi
 
+
       - name: Append Status and Push
         run: |
           set -euo pipefail
 
           FILE=$(find output/status -type f -name '*.txt' | head -n 1)
 
-          mkdir -p status-repo/status
-          cp "$FILE" status-repo/status/
+          cp "$FILE" status-repo/
 
           cd status-repo
 
-          git add status/
+          git add *.txt
           git commit -m "Update status: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           git push -u origin "$STATUS_BRANCH"
