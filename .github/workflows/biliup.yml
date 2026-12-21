@@ -28,7 +28,6 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Handle Docker Tags
         id: tags
         run: |
@@ -51,7 +50,21 @@ jobs:
             LATEST=false
             [ "$RELEASE" = "$NEWEST" ] && LATEST=true
             echo "Pending Build: $RELEASE (latest=$LATEST)"
-            MATRIX=$(jq -c --arg ref "$RELEASE" --argjson latest "$LATEST" '. + [{ref:$ref,latest:$latest}]' <<< "$MATRIX")
+            for PLATFORM in ${PLATFORMS//,/ }; do
+              case "$PLATFORM" in
+                linux/amd64)
+                  RUNNER="ubuntu-26.04"; QEMU=false ;;
+                linux/arm64|linux/arm64/v8)
+                  RUNNER="ubuntu-26.04-arm"; QEMU=false ;;
+                *)
+                  RUNNER="ubuntu-26.04"; QEMU=true ;;
+              esac
+              SLUG="${PLATFORM//\//-}"
+              MATRIX=$(jq -c --arg ref "$RELEASE" --argjson latest "$LATEST" \
+                --arg platform "$PLATFORM" --arg runner "$RUNNER" --arg slug "$SLUG" --argjson qemu "$QEMU" \
+                '. + [{ref:$ref,latest:$latest,platform:$platform,runner:$runner,slug:$slug,qemu:$qemu}]' \
+                <<< "$MATRIX")
+            done
           done
           if [ "$(jq length <<< "$MATRIX")" -gt 0 ]; then
             echo "need_build=true" >> $GITHUB_OUTPUT
@@ -60,39 +73,86 @@ jobs:
             echo "need_build=false" >> $GITHUB_OUTPUT
           fi
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+
   build:
-    name: build (${{ matrix.ref }})
+    name: build (${{ matrix.ref }} ${{ matrix.platform }})
     needs: check
     if: needs.check.outputs.need_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.check.outputs.matrix) }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Set up QEMU
+        if: matrix.qemu == true
         uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
       - name: Login to DockerHub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and Push
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: https://github.com/${{ env.UPSTREAM_REPO }}.git#${{ matrix.ref }}
           file: Dockerfile
-          platforms: ${{ env.PLATFORMS }}
-          push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ matrix.ref }}
-            ${{ matrix.latest && format('{0}/{1}:latest', secrets.DOCKERHUB_USERNAME, env.IMAGE_NAME) || '' }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.ref }}-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: merge manifests
+    needs: [check, build]
+    if: needs.check.outputs.need_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.workflow }}
+      MATRIX: ${{ needs.check.outputs.matrix }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create manifest lists and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          for REF in $(jq -r '.[].ref' <<< "$MATRIX" | sort -u); do
+            LATEST=$(jq -r --arg ref "$REF" '[.[] | select(.ref == $ref)][0].latest' <<< "$MATRIX")
+            tags=(-t "${IMAGE}:${REF}")
+            if [ "$LATEST" = "true" ]; then
+              tags+=(-t "${IMAGE}:latest")
+            fi
+            refs=()
+            for d in "digest-${REF}-"*; do
+              for f in "$d"/*; do
+                refs+=("${IMAGE}@sha256:$(basename "$f")")
+              done
+            done
+            printf 'Merging %s:\n' "$REF"; printf '  %s\n' "${tags[@]}" "${refs[@]}"
+            docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          done
